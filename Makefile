@@ -25,6 +25,7 @@ MODE      ?= release
 LTO       ?= 1
 PGO       ?=
 NET       ?=
+DEFAULT_NET ?= nets/netv4.bin
 DEPTH     ?= 9
 PGO_DEPTH ?= 12
 
@@ -60,7 +61,7 @@ endif
 vpath %.cpp $(SRCDIR)
 
 # every C++ file of the engine (add new ones here)
-SRCS := main.cpp uci.cpp search.cpp eval.cpp nnue.cpp book.cpp play.cpp tb.cpp
+SRCS := main.cpp uci.cpp search.cpp eval.cpp nnue.cpp book.cpp play.cpp tb.cpp embedded_net.cpp
 
 # Fathom (Syzygy probing): tbprobe.c includes tbchess.c itself, so only tbprobe.c is compiled
 FATHOM := $(firstword $(wildcard $(SRCDIR)/fathom/src/tbprobe.c $(SRCDIR)/fathom/tbprobe.c))
@@ -121,6 +122,11 @@ $(EXE): $(OBJS)
 $(BUILD)/%.o: %.cpp $(STAMP)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+# the net is pulled in by the assembler: no LTO for this object, and rebuild it when the net changes
+$(BUILD)/embedded_net.o: embedded_net.cpp $(DEFAULT_NET) $(STAMP)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -fno-lto -DNET_PATH='"$(DEFAULT_NET)"' -c $< -o $@
 
 $(BUILD)/fathom_tbprobe.o: $(FATHOM) $(STAMP)
 	@mkdir -p $(dir $@)

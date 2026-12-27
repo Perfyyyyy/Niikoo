@@ -39,7 +39,7 @@ AVX512-VNNI or AVX2 path is used instead. All paths give identical evaluations.
 | `Hash` | 64 | Transposition table size in MB |
 | `Threads` | 1 | Search threads |
 | `MoveOverhead` | 50 | Milliseconds kept in reserve for GUI/network lag |
-| `EvalFile` | empty | NNUE network file (empty = handcrafted evaluation) |
+| `EvalFile` | empty | NNUE network file (empty = the net built into the exe) |
 | `BookFile` | Perfect2023.bin | Polyglot opening book |
 | `Ponder` | false | Think on the opponent's time |
 | `SyzygyPath` | syzygy | Folder with Syzygy tablebases |

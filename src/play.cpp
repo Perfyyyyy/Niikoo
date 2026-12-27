@@ -7,7 +7,7 @@
 using namespace chess;
 
 void play() {
-    setSearchInfo(false);                 // no per-depth spam in terminal play
+    setSearchInfo(false);                 
     Board b(constants::STARTPOS);
     std::string in;
     std::cout << "Play as white? (y/n): ";
@@ -51,7 +51,7 @@ void play() {
                 for (const Move& m : legal)
                     if (uci::moveToUci(m) == bm) { chosen = m; found = true; break; }
             if (!found) {
-                Board work = b;           // search leaves the board mid-search on timeout
+                Board work = b;           
                 chosen = search(work, 64, 5000);
             }
             std::cout << "AI plays: " << uci::moveToUci(chosen) << "\n";

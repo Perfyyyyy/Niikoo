@@ -11,10 +11,10 @@ using namespace chess;
 
 namespace {
 struct BookEntry { uint64_t key; uint16_t move; uint16_t weight; };
-std::vector<BookEntry> book;                 // sorted by key (Polyglot format)
+std::vector<BookEntry> book;                 
 std::mt19937 rng{std::random_device{}()};
 
-uint64_t be(const unsigned char* p, int n) { // big-endian read
+uint64_t be(const unsigned char* p, int n) { 
     uint64_t v = 0;
     for (int i = 0; i < n; ++i) v = (v << 8) | p[i];
     return v;
@@ -25,24 +25,19 @@ bool loadBook(const std::string& path) {
     book.clear();
     std::ifstream f(path, std::ios::binary);
     if (!f) return false;
-    std::vector<unsigned char> data((std::istreambuf_iterator<char>(f)),
-                                    std::istreambuf_iterator<char>());
+    std::vector<unsigned char> data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     book.clear();
-    for (size_t i = 0; i + 16 <= data.size(); i += 16)   // 16 bytes per entry
-        book.push_back({be(&data[i], 8), (uint16_t)be(&data[i + 8], 2),
-                        (uint16_t)be(&data[i + 10], 2)});
+    for (size_t i = 0; i + 16 <= data.size(); i += 16)
+        book.push_back({be(&data[i], 8), (uint16_t)be(&data[i + 8], 2), (uint16_t)be(&data[i + 10], 2)});
     return !book.empty();
 }
 
 std::string bookMove(const Board& board) {
     if (book.empty()) return "";
     uint64_t key = board.hash();
-    auto it = std::lower_bound(book.begin(), book.end(), key,
-        [](const BookEntry& e, uint64_t k) { return e.key < k; });
-
+    auto it = std::lower_bound(book.begin(), book.end(), key, [](const BookEntry& e, uint64_t k) { return e.key < k; });
     Movelist legal;
     movegen::legalmoves(legal, board);
-
     std::vector<std::pair<std::string, int>> options;
     int total = 0;
     for (; it != book.end() && it->key == key; ++it) {
@@ -61,7 +56,7 @@ std::string bookMove(const Board& board) {
     }
     if (options.empty()) return "";
 
-    int pick = (int)(rng() % total);             // weighted random choice
+    int pick = (int)(rng() % total);           
     for (auto& o : options) {
         if (pick < o.second) return o.first;
         pick -= o.second;

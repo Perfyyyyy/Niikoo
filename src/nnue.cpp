@@ -9,40 +9,10 @@
 #include <immintrin.h>
 #include <cpuid.h>
 #define NNUE_X86 1
-// AVX-VNNI (VEX-encoded vpdpbusd) intrinsics need GCC >= 11 or clang >= 12; older compilers just skip that path.
 #if (defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 11) || (defined(__clang__) && __clang_major__ >= 12)
 #define NNUE_AVXVNNI 1
 #endif
 #endif
-
-// Net file layout, v3 (little endian), written by nnue_tools/nnue_format.py:
-//   char    magic[8] = "CHSNNUE3"
-//   uint32  L1 (hidden), int32 QA, int32 QW, int32 SCALE, uint32 kingBuckets, outputBuckets, l2, l3
-//   int16   ftWeights[kingBuckets * 768][L1]     (real weight * QA)
-//   int16   ftBias[L1]                           (real bias * QA)
-//   int16   l2Weights[outputBuckets][l2][L1]     (real weight * QW)
-//   float   l2Bias[outputBuckets][l2]
-//   float   l3Weights[outputBuckets][l3][l2], l3Bias[outputBuckets][l3]
-//   float   outWeights[outputBuckets][l3], outBias[outputBuckets]
-//
-// Inference, for output bucket b:
-//   c = clamp(acc, 0, QA);  p = (c[i] * c[i + L1/2] + 128) >> 8      (pairwise per perspective: side to move first, then the other)
-//   z[j] = sum_i p[i] * l2W[b][j][i]            (int32, exact)
-//   h2 = clamp(z / (PSCALE * QW) + l2B, 0, 1),  PSCALE = QA*QA/256       (float from here on)
-//   h3 = clamp(l3W * h2 + l3B, 0, 1);  out = outW . h3 + outB;  score = trunc(out * SCALE)
-//
-// Speed-oriented changes relative to the first v3 engine code (the net file format is unchanged):
-//  * l2 weights are held as int8 in memory. At load every row (one output neuron of one bucket) is rescaled so that
-//    max|w| <= 64 (rows that already fit are kept exactly) and rounded; the per-row factor goes into s2[bucket][j].
-//    |w| <= 64 and inputs <= 254 guarantee that the int16 pair sums of maddubs never saturate, so the integer sums
-//    are exact for the int8 weights, and the plain and AVX2 code agree bit for bit.
-//  * the dense layer has VNNI paths: vpdpbusd does u8 x s8 -> int32 accumulate in one instruction (replacing
-//    maddubs + madd + add). AVX-VNNI is preferred, AVX512-VNNI (256-bit, needs AVX512VL) is the fallback, otherwise the AVX2
-//    path runs. All three add the same exact int32 products, so the integer sums are identical.
-//  * prefetchFeature() pulls a first-layer weight row (~1.5 KB at L1 = 768) towards the cache ahead of the update.
-//  * l3 weights are stored transposed ([bucket][l2][l3]) so the AVX2 tail is 16 broadcast multiply-adds over l3 lanes.
-//    The output dot product has a fixed summation order (8 lane partial sums, then a fixed tree) that the plain code
-//    reproduces exactly; no FMA is used, so plain and AVX2 float tails give identical results.
 
 namespace nnue {
 
@@ -50,63 +20,65 @@ namespace {
 struct Net {
     int hidden = 0, qa = 255, qw = 512, scale = 400;
     std::vector<int16_t> ftW, ftB;
-    std::vector<int8_t>  l2W8;                      // [bucket][L2][L1], rows rescaled to max|w| <= 64
-    std::vector<float>   s2;                        // [bucket][L2]: 1 / (PSCALE * QW * rowScale)
-    std::vector<float>   l2B, l3WT, l3B, outW, outB;   // l3WT is [bucket][L2][L3] (transposed)
+    std::vector<int8_t>  l2W8;                      
+    std::vector<float>   s2;                        
+    std::vector<float>   l2B, l3WT, l3B, outW, outB;   
 };
 Net g_net;
 bool g_loaded = false;
-uint32_t g_netId = 0;        // bumped on every load / unload
-bool g_avx2 = false;         // this CPU can run the AVX2 paths (checked once, at load)
-bool g_simdAllowed = true;   // tests can switch the SIMD paths off to compare against the plain C++ code
-int  g_vnni = 0;             // 0 none, 1 AVX-VNNI, 2 AVX512-VNNI (+VL); set at load
-bool g_vnniAllowed = true;   // tests can switch VNNI off to compare against the AVX2 path
-
+uint32_t g_netId = 0;        
+bool g_avx2 = false;         
+bool g_simdAllowed = true;
+int  g_vnni = 0;             
+bool g_vnniAllowed = true;   
 bool fail(std::string* err, const char* msg) { if (err) *err = msg; return false; }
 
-template <class T>
-bool readVec(FILE* f, std::vector<T>& v, size_t n) {
-    v.resize(n);
-    return std::fread(v.data(), sizeof(T), n, f) == n;
-}
-}  // namespace
+struct Reader {
+    const unsigned char* p;
+    size_t left;
+    bool get(void* dst, size_t n) {
+        if (n > left) return false;
+        std::memcpy(dst, p, n); p += n; left -= n;
+        return true;
+    }
+};
 
-bool load(const std::string& path, std::string* err) {
-    FILE* f = std::fopen(path.c_str(), "rb");
-    if (!f) return fail(err, "cannot open net file");
+template <class T>
+bool readVec(Reader& r, std::vector<T>& v, size_t n) {
+    v.resize(n);
+    return r.get(v.data(), n * sizeof(T));
+}
+}
+
+bool loadMemory(const unsigned char* data, size_t size, std::string* err) {
+    Reader r{data, size};
     char magic[8];
-    if (std::fread(magic, 1, 8, f) != 8) { std::fclose(f); return fail(err, "bad net header"); }
+    if (!r.get(magic, 8)) return fail(err, "bad net header");
     if (std::memcmp(magic, "CHSNNUE1", 8) == 0 || std::memcmp(magic, "CHSNNUE2", 8) == 0) {
-        std::fclose(f);
         return fail(err, "this is an old (v1/v2) net; the engine needs a v3 net, retrain with the new train.py");
     }
     uint32_t hidden = 0, kb = 0, ob = 0, l2 = 0, l3 = 0; int32_t qa = 0, qw = 0, scale = 0;
-    if (std::memcmp(magic, "CHSNNUE3", 8) != 0 || std::fread(&hidden, 4, 1, f) != 1 || std::fread(&qa, 4, 1, f) != 1 ||
-        std::fread(&qw, 4, 1, f) != 1 || std::fread(&scale, 4, 1, f) != 1 || std::fread(&kb, 4, 1, f) != 1 ||
-        std::fread(&ob, 4, 1, f) != 1 || std::fread(&l2, 4, 1, f) != 1 || std::fread(&l3, 4, 1, f) != 1) {
-        std::fclose(f);
+    if (std::memcmp(magic, "CHSNNUE3", 8) != 0 || !r.get(&hidden, 4) || !r.get(&qa, 4) ||
+        !r.get(&qw, 4) || !r.get(&scale, 4) || !r.get(&kb, 4) ||
+        !r.get(&ob, 4) || !r.get(&l2, 4) || !r.get(&l3, 4)) {
         return fail(err, "bad net header");
     }
     if (hidden == 0 || hidden > (uint32_t)MAX_HIDDEN || (hidden % 64) || qa <= 0 || qa > 255 || qw <= 0 || scale <= 0 ||
         kb != (uint32_t)KING_BUCKETS || ob != (uint32_t)OUTPUT_BUCKETS || l2 != (uint32_t)L2 || l3 != (uint32_t)L3) {
-        std::fclose(f);
         return fail(err, "unsupported net parameters");
     }
-    Net n;                                          // read into a temporary so a bad file never clobbers a working net
+    Net n;                                          
     n.hidden = (int)hidden; n.qa = qa; n.qw = qw; n.scale = scale;
     const size_t H = hidden;
     std::vector<int16_t> l2W16;
     std::vector<float> l3W;
-    bool ok = readVec(f, n.ftW, (size_t)KING_BUCKETS * NUM_FEATURES * H) && readVec(f, n.ftB, H) &&
-              readVec(f, l2W16, (size_t)OUTPUT_BUCKETS * L2 * H) && readVec(f, n.l2B, (size_t)OUTPUT_BUCKETS * L2) &&
-              readVec(f, l3W, (size_t)OUTPUT_BUCKETS * L3 * L2) && readVec(f, n.l3B, (size_t)OUTPUT_BUCKETS * L3) &&
-              readVec(f, n.outW, (size_t)OUTPUT_BUCKETS * L3) && readVec(f, n.outB, (size_t)OUTPUT_BUCKETS);
-    const bool extra = ok && std::fgetc(f) != EOF;      // trailing bytes: wrong file
-    std::fclose(f);
+    bool ok = readVec(r, n.ftW, (size_t)KING_BUCKETS * NUM_FEATURES * H) && readVec(r, n.ftB, H) &&
+              readVec(r, l2W16, (size_t)OUTPUT_BUCKETS * L2 * H) && readVec(r, n.l2B, (size_t)OUTPUT_BUCKETS * L2) &&
+              readVec(r, l3W, (size_t)OUTPUT_BUCKETS * L3 * L2) && readVec(r, n.l3B, (size_t)OUTPUT_BUCKETS * L3) &&
+              readVec(r, n.outW, (size_t)OUTPUT_BUCKETS * L3) && readVec(r, n.outB, (size_t)OUTPUT_BUCKETS);
+    const bool extra = ok && r.left != 0;      
     if (!ok || extra) return fail(err, "net file has the wrong size");
 
-    // int8 requantisation of the first dense layer, per row. |w8| <= 64 keeps maddubs (u8 <= 254 times s8, two summed
-    // into int16) below 2 * 254 * 64 = 32512 < 32767, and the int32 row sums far below 2^31.
     n.l2W8.resize(l2W16.size());
     n.s2.resize((size_t)OUTPUT_BUCKETS * L2);
     for (size_t row = 0; row < (size_t)OUTPUT_BUCKETS * L2; ++row) {
@@ -119,7 +91,6 @@ bool load(const std::string& path, std::string* err) {
         }
         n.s2[row] = (float)(1.0 / ((double)qa * qa / 256.0 * qw * s));
     }
-    // transpose l3 weights: file order is [bucket][k < L3][j < L2], the engine wants [bucket][j][k]
     n.l3WT.resize(l3W.size());
     for (size_t b = 0; b < (size_t)OUTPUT_BUCKETS; ++b)
         for (size_t k = 0; k < (size_t)L3; ++k)
@@ -133,7 +104,7 @@ bool load(const std::string& path, std::string* err) {
     g_vnni = 0;
     if (g_avx2) {
 #ifdef NNUE_AVXVNNI
-        unsigned a = 0, b = 0, c = 0, d = 0;            // CPUID.(EAX=7,ECX=1):EAX bit 4 = AVX-VNNI (YMM state is covered by the avx2 check)
+        unsigned a = 0, b = 0, c = 0, d = 0;            
         if (__get_cpuid_count(7, 1, &a, &b, &c, &d) && (a & (1u << 4))) g_vnni = 1;
 #endif
         if (g_vnni == 0 && __builtin_cpu_supports("avx512vnni") && __builtin_cpu_supports("avx512vl")) g_vnni = 2;
@@ -143,7 +114,18 @@ bool load(const std::string& path, std::string* err) {
     return true;
 }
 
-void unload()        { g_loaded = false; ++g_netId; }
+bool load(const std::string& path, std::string* err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return fail(err, "cannot open net file");
+    std::vector<unsigned char> buf;
+    unsigned char chunk[1 << 16];
+    size_t got;
+    while ((got = std::fread(chunk, 1, sizeof(chunk), f)) > 0) buf.insert(buf.end(), chunk, chunk + got);
+    std::fclose(f);
+    return loadMemory(buf.data(), buf.size(), err);
+}
+
+
 bool loaded()        { return g_loaded; }
 int  hiddenSize()    { return g_net.hidden; }
 
@@ -184,7 +166,7 @@ void addFeatureRaw(int16_t* a, int feature) {
     const int H = g_net.hidden;
     const int16_t* w = featureRow(feature);
 #ifdef NNUE_X86
-    if (g_avx2 && g_simdAllowed) { addAVX2(a, w, H); return; }       // H is a multiple of 64 (checked at load)
+    if (g_avx2 && g_simdAllowed) { addAVX2(a, w, H); return; }       
 #endif
     for (int i = 0; i < H; ++i) a[i] = (int16_t)(a[i] + w[i]);
 }
@@ -205,7 +187,7 @@ uint32_t netId() { return g_netId; }
 void loadBias(int16_t* dst) { std::memcpy(dst, g_net.ftB.data(), (size_t)g_net.hidden * sizeof(int16_t)); }
 
 #ifdef NNUE_X86
-// dst = src - sum(sw[0..NS)) + sum(aw[0..NA)) in one pass; NS and NA are compile-time so the inner loops unroll.
+
 template <int NS, int NA>
 __attribute__((target("avx2"))) static void updateAVX2(int16_t* dst, const int16_t* src, const int16_t* const* sw,
                                                        const int16_t* const* aw, int n) {
@@ -226,11 +208,11 @@ void updatePerspective(int16_t* dst, const int16_t* src, const int* subs, int ns
     for (int i = 0; i < na; ++i) aw[i] = featureRow(adds[i]);
 #ifdef NNUE_X86
     if (g_avx2 && g_simdAllowed) {
-        switch (ns * 5 + na) {                                       // the shapes chess moves produce, then a generic case
-            case 0:        if (dst != src) std::memcpy(dst, src, (size_t)H * sizeof(int16_t)); return;   // null move
-            case 1 * 5 + 1: updateAVX2<1, 1>(dst, src, sw, aw, H); return;                               // quiet move, promotion
-            case 2 * 5 + 1: updateAVX2<2, 1>(dst, src, sw, aw, H); return;                               // capture, en passant
-            case 2 * 5 + 2: updateAVX2<2, 2>(dst, src, sw, aw, H); return;                               // castling
+        switch (ns * 5 + na) {                                      
+            case 0:        if (dst != src) std::memcpy(dst, src, (size_t)H * sizeof(int16_t)); return;   
+            case 1 * 5 + 1: updateAVX2<1, 1>(dst, src, sw, aw, H); return;                               
+            case 2 * 5 + 1: updateAVX2<2, 1>(dst, src, sw, aw, H); return;                               
+            case 2 * 5 + 2: updateAVX2<2, 2>(dst, src, sw, aw, H); return;                               
             default: break;
         }
     }
@@ -250,8 +232,8 @@ void prefetchFeature(int feature) {
     if (!g_loaded) return;
     const char* p = (const char*)featureRow(feature);
     const char* end = p + (size_t)g_net.hidden * sizeof(int16_t);
-    for (; p < end; p += 64) __builtin_prefetch(p, 0, 3);   // one hint per cache line of the row
-    __builtin_prefetch(end - 1, 0, 3);                      // last line, in case the row is not 64-byte aligned
+    for (; p < end; p += 64) __builtin_prefetch(p, 0, 3);   
+    __builtin_prefetch(end - 1, 0, 3);                      
 }
 
 void setVnni(bool on) { g_vnniAllowed = on; }
@@ -262,10 +244,8 @@ const char* simdName() {
     return "avx2";
 }
 
-// ---- evaluation ----
 static_assert(L2 % 4 == 0 && L3 % 8 == 0, "AVX2 tail assumes L2 % 4 == 0 and L3 % 8 == 0");
 
-// Integer part, plain: pairwise product, then 16 int8 dot products. Exact, identical to the AVX2 code.
 static void denseIntPlain(const Accumulator& acc, int stm, int bucket, int32_t z[L2]) {
     const Net& n = g_net;
     const int H = n.hidden, half = H / 2, qa = n.qa;
@@ -288,7 +268,6 @@ static void denseIntPlain(const Accumulator& acc, int stm, int bucket, int32_t z
     }
 }
 
-// Float tail, plain. Same operations in the same order as the AVX2 tail (no FMA, fixed reduction tree).
 static float tailPlain(const int32_t z[L2], int bucket) {
     const Net& n = g_net;
     float h2[L2];
@@ -314,7 +293,6 @@ static float tailPlain(const int32_t z[L2], int bucket) {
 }
 
 #ifdef NNUE_X86
-// Pairwise product packed to u8 (shared by the AVX2 and VNNI dense paths). x must be 32-byte aligned.
 __attribute__((always_inline, target("avx2"))) static inline void packPairwiseAVX2(const Accumulator& acc, int stm, uint8_t* x) {
     const Net& n = g_net;
     const int H = n.hidden, half = H / 2;
@@ -327,17 +305,13 @@ __attribute__((always_inline, target("avx2"))) static inline void packPairwiseAV
             for (int h = 0; h < 2; ++h) {
                 const __m256i c0 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(a + i + 16 * h)), zero), qmax);
                 const __m256i c1 = _mm256_min_epi16(_mm256_max_epi16(_mm256_loadu_si256((const __m256i*)(a + i + 16 * h + half)), zero), qmax);
-                // c0 * c1 + 128 <= 65153 fits 16 bits unsigned; the logical shift gives (c0*c1 + 128) >> 8 exactly (<= 254)
                 p[h] = _mm256_srli_epi16(_mm256_add_epi16(_mm256_mullo_epi16(c0, c1), rnd), 8);
             }
-            // packus works within 128-bit lanes (order a0-7 b0-7 a8-15 b8-15); the permute restores a0-15 b0-15
             _mm256_store_si256((__m256i*)(dst + i), _mm256_permute4x64_epi64(_mm256_packus_epi16(p[0], p[1]), 0xD8));
         }
     }
 }
 
-// Integer part, AVX2: maddubs(x_u8, w_s8) -> int16 pair sums -> madd(.,1) -> int32.
-// Four output rows are processed together so every x load is used four times.
 __attribute__((target("avx2"))) static void denseIntAVX2(const Accumulator& acc, int stm, int bucket, int32_t z[L2]) {
     const Net& n = g_net;
     const int H = n.hidden;
@@ -355,15 +329,12 @@ __attribute__((target("avx2"))) static void denseIntAVX2(const Accumulator& acc,
             s2 = _mm256_add_epi32(s2, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, _mm256_loadu_si256((const __m256i*)(w0 + 2 * H + i))), ones));
             s3 = _mm256_add_epi32(s3, _mm256_madd_epi16(_mm256_maddubs_epi16(xv, _mm256_loadu_si256((const __m256i*)(w0 + 3 * H + i))), ones));
         }
-        // horizontal sums of the four accumulators in one go: result lanes = (s0, s1, s2, s3)
         const __m256i h01 = _mm256_hadd_epi32(s0, s1), h23 = _mm256_hadd_epi32(s2, s3);
         const __m256i h   = _mm256_hadd_epi32(h01, h23);
         _mm_storeu_si128((__m128i*)(z + j), _mm_add_epi32(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1)));
     }
 }
 
-// Integer part, VNNI: one vpdpbusd per 32 inputs and row (u8 x s8, four products summed straight into int32 lanes).
-// DPBUSD(acc, u8, s8) is the intrinsic of the respective instruction set. No int16 intermediate, so no saturation question at all.
 #define NNUE_DENSE_VNNI_BODY(DPBUSD)                                                                                    \
     const Net& n = g_net;                                                                                               \
     const int H = n.hidden;                                                                                             \
@@ -396,7 +367,6 @@ __attribute__((target("avx2,avx512f,avx512vl,avx512vnni"))) static void denseInt
 }
 #undef NNUE_DENSE_VNNI_BODY
 
-// Float tail, AVX2 (mul + add, never FMA, so the results equal tailPlain exactly).
 __attribute__((target("avx2"))) static float tailAVX2(const int32_t z[L2], int bucket) {
     const Net& n = g_net;
     const __m256 zero = _mm256_setzero_ps(), one = _mm256_set1_ps(1.f);
@@ -421,9 +391,9 @@ __attribute__((target("avx2"))) static float tailAVX2(const int32_t z[L2], int b
         const __m256 prod = _mm256_mul_ps(_mm256_loadu_ps(wo + c * 8), _mm256_min_ps(_mm256_max_ps(h3[c], zero), one));
         t = c == 0 ? prod : _mm256_add_ps(t, prod);
     }
-    __m128 u = _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));   // u[m] = t[m] + t[m+4]
-    u = _mm_add_ps(u, _mm_movehl_ps(u, u));                                          // (u0+u2, u1+u3, ...)
-    u = _mm_add_ss(u, _mm_shuffle_ps(u, u, 1));                                      // (u0+u2) + (u1+u3)
+    __m128 u = _mm_add_ps(_mm256_castps256_ps128(t), _mm256_extractf128_ps(t, 1));   
+    u = _mm_add_ps(u, _mm_movehl_ps(u, u));                                          
+    u = _mm_add_ss(u, _mm_shuffle_ps(u, u, 1));                                      
     return n.outB[bucket] + _mm_cvtss_f32(u);
 }
 #endif
@@ -446,7 +416,7 @@ int evaluate(const Accumulator& acc, int stm, int bucket) {
         denseIntPlain(acc, stm, bucket, z);
         o = tailPlain(z, bucket);
     }
-    return (int)(o * (float)g_net.scale);               // truncates toward zero
+    return (int)(o * (float)g_net.scale);              
 }
 
-}  // namespace nnue
+} 

@@ -51,7 +51,6 @@ static unsigned epOf(const Board& b) {
     return b.enpassantSq() == Square::NO_SQ ? 0u : (unsigned)b.enpassantSq().index();
 }
 
-// Fathom: TB_LOSS 0, TB_BLESSED_LOSS 1, TB_DRAW 2, TB_CURSED_WIN 3, TB_WIN 4  ->  -2..2
 bool tbProbeWDL(const Board& b, int& wdl) {
     if (!tbCanProbe(b) || b.halfMoveClock() != 0) return false;
     const Bits x = bitsOf(b);
@@ -73,12 +72,11 @@ bool tbProbeRoot(const Board& b, TBRoot& out) {
     Movelist legal;
     movegen::legalmoves(legal, b);
 
-    // Fathom move (from, to, promotion) -> legal move of the board
     auto find = [&](unsigned from, unsigned to, unsigned promo) -> Move {
         for (const Move& m : legal) {
             if ((unsigned)m.from().index() != from || (unsigned)m.to().index() != to) continue;
             const bool isPromo = m.typeOf() == Move::PROMOTION;
-            unsigned mp = 0;                               // Fathom: 1 queen, 2 rook, 3 bishop, 4 knight
+            unsigned mp = 0;                               
             if (isPromo) {
                 switch ((int)m.promotionType()) {
                     case (int)PieceType::QUEEN:  mp = 1; break;
