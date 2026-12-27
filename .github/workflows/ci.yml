@@ -23,7 +23,7 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
       - name: Build
         run: make -j4 ARCH=-mavx2
-      - name: Bench (handcrafted eval)
+      - name: Bench
         run: make bench
       - uses: actions/upload-artifact@v4
         with:

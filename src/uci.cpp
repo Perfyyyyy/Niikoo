@@ -10,6 +10,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <atomic>
 
 using namespace chess;
 
@@ -28,16 +29,16 @@ static const char* BENCH_FENS[] = {
     "3r2k1/p4ppp/1p6/8/2P5/1P3P2/P5PP/3R2K1 w - - 0 1"};
 
 void runBench(int depth) {
-    tbSetEnabled(false);                             // tablebases off so bench node counts stay fixed
-    const size_t oldHash = hashSizeMB();             // NEW (first lines)
+    tbSetEnabled(false);                             
+    const size_t oldHash = hashSizeMB();             
     const int oldThreads = threadCount();
-    setHashSize(16);                                 // NEW: fixed table size so bench numbers don't depend on Hash
-    setThreads(1);                                   // one thread: multi-threaded node counts are not reproducible
+    setHashSize(16);                                 
+    setThreads(1);                                   
     setSearchInfo(false);
     uint64_t total = 0;
     auto t0 = std::chrono::steady_clock::now();
     for (const char* fen : BENCH_FENS) {
-        clearTT();                                   // every position starts from a clean slate
+        clearTT();                                   
         Board b(fen);
         search(b, depth, 1000000000);
         total += searchNodes();
@@ -46,20 +47,16 @@ void runBench(int depth) {
     std::cout << "Nodes searched: " << total << "\nTime: " << (long long)ms << " ms\nNPS: "
               << (long long)(total / (ms / 1000.0)) << std::endl;
     setSearchInfo(true);
-    setHashSize(oldHash);                            // NEW (last line): put the Hash setting back
+    setHashSize(oldHash);                            
     setThreads(oldThreads);
     tbSetEnabled(true);
 }
 
-// Splits the clock into a soft target and a hard cap for this move.
-// Sudden death: ~1/30 of the clock plus most of the increment. With movestogo: spread the clock over
-// the moves left to the next time control. The hard cap is a few times the soft target but always
-// a safe fraction of what is left, so one deep search can never flag us.
 static void allocateTime(int64_t clock, int64_t inc, int movestogo, int overhead, SearchLimits& lim) {
     const double avail = (double)std::max<int64_t>(1, clock - overhead);
     const int mtg = movestogo > 0 ? std::min(movestogo, 50) : 30;
     double soft = avail / mtg + inc * 0.75;
-    if (mtg == 1) soft = avail * 0.7;                    // last move before the control: use most of it
+    if (mtg == 1) soft = avail * 0.7;                    
     const double hardFrac = mtg == 1 ? 0.90 : (mtg <= 3 ? 0.60 : 0.40);
     double hard = std::min(soft * 5.0, avail * hardFrac);
     hard = std::max(hard, 1.0);
@@ -69,22 +66,21 @@ static void allocateTime(int64_t clock, int64_t inc, int movestogo, int overhead
     lim.dynamic = true;
 }
 
-static bool g_ponderOption = false;     // UCI option "Ponder": only then do we append "ponder <move>"
+static std::atomic<bool> g_ponderOption{false};    
 
-// While "go ponder" has not been confirmed (ponderhit) or cancelled (stop), UCI forbids sending bestmove.
 static void waitWhilePondering() {
     while (isPondering() && !stopRequested())
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
 
-// Runs on its own thread so the main loop can still read "stop" / "quit" while thinking.
+
 static void thinkAndReply(Board work, SearchLimits lim) {
-    const Board root = work;             // search() leaves its board mid-search on timeout
+    const Board root = work;             
     Move m;
     const std::string bm = bookMove(work);
-    if (!bm.empty()) m = uci::uciToMove(root, bm);     // book move: no search, the ponder move comes from a quick one
+    if (!bm.empty()) m = uci::uciToMove(root, bm);     
     else             m = search(work, lim);
-    waitWhilePondering();                // search may finish early (forced move, mate, depth limit) while pondering
+    waitWhilePondering();                
     if (m == Move()) {
         std::cout << "bestmove 0000" << std::endl;
         return;
@@ -101,7 +97,7 @@ void uciLoop() {
     Board board(constants::STARTPOS);
     std::string line;
     std::thread worker;
-    int moveOverhead = 50;                 // ms kept in reserve for GUI / network lag
+    int moveOverhead = 50;                 
 
     auto finishSearch = [&]() {
         requestStop();
@@ -129,41 +125,43 @@ void uciLoop() {
             std::cout << "readyok" << std::endl;
         } else if (cmd == "setoption") {
             std::string tok, name, value;
-            ss >> tok;                                   // "name"
+            ss >> tok;                                   
             while (ss >> tok && tok != "value") name += (name.empty() ? "" : " ") + tok;
             while (ss >> tok) value += (value.empty() ? "" : " ") + tok;
             if (name == "BookFile") {
+                finishSearch();
                 if (!loadBook(value)) std::cerr << "Warning: could not load book " << value << std::endl;
             } else if (name == "MoveOverhead") {
                 moveOverhead = std::max(0, std::atoi(value.c_str()));
             } else if (name == "Hash") {
-                finishSearch();                          // the table must not be resized mid-search
+                finishSearch();                          
                 setHashSize((size_t)std::max(1, std::atoi(value.c_str())));
             } else if (name == "Threads") {
-                finishSearch();                          // helper state must not change under a running search
+                finishSearch();                          
                 setThreads(std::atoi(value.c_str()));
             } else if (name == "Ponder") {
                 g_ponderOption = (value == "true");
             } else if (name == "EvalFile") {
-                finishSearch();                          // never swap the eval under a running search
+                finishSearch();                          
                 if (value.empty() || value == "<empty>") {
-                    unloadNNUE();
+                    loadEmbeddedNNUE();
                     clearTT();
-                    std::cout << "info string NNUE off, using the handcrafted eval" << std::endl;
+                    std::cout << "info string using the embedded net" << std::endl;
                 } else {
                     std::string err;
                     if (loadNNUE(value, &err)) {
-                        clearTT();                       // stored scores came from the old eval
+                        clearTT();                       
                         std::cout << "info string NNUE loaded: " << value << std::endl;
                     } else {
                         std::cout << "info string could not load net '" << value << "': " << err << std::endl;
                     }
                 }
             } else if (name == "SyzygyPath") {
-                finishSearch();                          // never swap tables under a running search
+                finishSearch();                          
                 if (!tbInit(value)) std::cerr << "Warning: no Syzygy tables found in '" << value << "'" << std::endl;
                 else std::cout << "info string Syzygy tables loaded, up to " << tbLargest() << " pieces" << std::endl;
             } else if (name == "SyzygyProbeDepth") {
+                finishSearch();
                 tbSetProbeDepth(std::atoi(value.c_str()));
             } else if (name == "Clear Hash") {
                 finishSearch();
@@ -209,21 +207,20 @@ void uciLoop() {
             lim.maxDepth = depth;
             lim.infinite = infinite;
             if (movetime > 0) {
-                lim.softMs = lim.hardMs = std::max(1, movetime - moveOverhead);   // fixed time: use all of it
+                lim.softMs = lim.hardMs = std::max(1, movetime - moveOverhead);   
             } else {
                 bool white = board.sideToMove() == Color::WHITE;
                 int clock = white ? wtime : btime, inc = white ? winc : binc;
                 if (clock >= 0) allocateTime(clock, inc, movestogo, moveOverhead, lim);
                 else if (!depthGiven && !infinite) lim.softMs = lim.hardMs = 3000;
-                // else: fixed depth / analysis, no cut-off
             }
 
             resetStop();
-            setPondering(ponder);                // before the worker starts, so an early "ponderhit" is not lost
+            setPondering(ponder);                
             worker = std::thread(thinkAndReply, board, lim);
 
         } else if (cmd == "ponderhit") {
-            ponderHit();                         // the opponent played our predicted move: start the clock
+            ponderHit();                        
 
         } else if (cmd == "bench") {
             int d = 0;
@@ -235,7 +232,7 @@ void uciLoop() {
             runBench(d);
                
         } else if (cmd == "stop") {
-            finishSearch();                       // the worker prints "bestmove" as it unwinds
+            finishSearch();                       
         } else if (cmd == "quit") {
             break;
         }
