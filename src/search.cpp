@@ -611,7 +611,9 @@ static bool hasNonPawnMaterial(const Board& b) {
 static int quiesce(ThreadData& td, Board& b, int alpha, int beta, int ply) {
     checkTime(td);
 
-    if (b.isInsufficientMaterial() || b.isHalfMoveDraw() || b.isRepetition(1)) return 0;
+    if (b.isInsufficientMaterial() || b.isRepetition(1)) return 0;
+    if (b.isHalfMoveDraw())
+        return b.getHalfMoveDrawType().first == GameResultReason::CHECKMATE ? -(MATE - ply) : 0;
     if (ply >= MAX_PLY) return evalAt(td, b, ply);
 
     const bool inCheck = b.inCheck();
@@ -695,7 +697,9 @@ static int quiesce(ThreadData& td, Board& b, int alpha, int beta, int ply) {
 static int negamax(ThreadData& td, Board& b, int depth, int alpha, int beta, int ply, bool canNull, Move excluded = Move()) {
     checkTime(td);
     td.pvLen[ply] = ply;                              
-    if (b.isInsufficientMaterial() || b.isHalfMoveDraw() || b.isRepetition(1)) return 0;
+    if (b.isInsufficientMaterial() || b.isRepetition(1)) return 0;
+    if (b.isHalfMoveDraw())
+        return b.getHalfMoveDrawType().first == GameResultReason::CHECKMATE ? -(MATE - ply) : 0;
     if (ply >= MAX_PLY) return evalAt(td, b, ply);
 
 
