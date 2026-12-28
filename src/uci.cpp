@@ -11,6 +11,7 @@
 #include <string>
 #include <thread>
 #include <atomic>
+#include <climits>
 
 using namespace chess;
 
@@ -68,19 +69,18 @@ static void allocateTime(int64_t clock, int64_t inc, int movestogo, int overhead
 
 static std::atomic<bool> g_ponderOption{false};    
 
-static void waitWhilePondering() {
-    while (isPondering() && !stopRequested())
+static void waitForRelease(bool infinite) {
+    while ((infinite || isPondering() && !stopRequested()))
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
 }
-
 
 static void thinkAndReply(Board work, SearchLimits lim) {
     const Board root = work;             
     Move m;
-    const std::string bm = bookMove(work);
+    const std::string bm = lim.infinite ? std::string() : bookMove(work);
     if (!bm.empty()) m = uci::uciToMove(root, bm);     
     else             m = search(work, lim);
-    waitWhilePondering();                
+    waitForRelease(lim.infinite);                
     if (m == Move()) {
         std::cout << "bestmove 0000" << std::endl;
         return;
@@ -180,15 +180,31 @@ void uciLoop() {
             } else {
                 std::string fen;
                 while (ss >> t && t != "moves") fen += (fen.empty() ? "" : " ") + t;
-                board = Board(fen);
+                const std::string placement = fen.substr(0, fen.find(' '));
+                Board next;
+                if (std::count(placement.begin(), placement.end(), 'K') != 1 ||
+                    std::count(placement.begin(), placement.end(), 'k') != 1 || !next.setFen(fen)){
+                    std::cout << "info string invalid fen" << std::endl;
+                    continue;
+                }
+                board = next;
             }
             if (t == "moves") {
                 std::string mv;
-                while (ss >> mv) board.makeMove(uci::uciToMove(board, mv));
+                while (ss >> mv) {
+                    Movelist legal;
+                    movegen::legalmoves(legal, board);
+                    auto it = std::find_if(legal.begin(), legal.end(), [&](const Move& m) { return uci::moveToUci(m) == mv; });
+                    if (it == legal.end()) {
+                        std::cout << "info string illegal move" << mv << std::endl;
+                        break;
+                    }
+                    board.makeMove(*it);
+                }
             }
         } else if (cmd == "go") {
             finishSearch();
-            int wtime = -1, btime = -1, winc = 0, binc = 0, movetime = -1, movestogo = -1, depth = 64;
+            int wtime = INT_MIN, btime = INT_MIN, winc = 0, binc = 0, movetime = -1, movestogo = -1, depth = 64;
             bool depthGiven = false, infinite = false, ponder = false;
             std::string tok;
             while (ss >> tok) {
@@ -211,7 +227,7 @@ void uciLoop() {
             } else {
                 bool white = board.sideToMove() == Color::WHITE;
                 int clock = white ? wtime : btime, inc = white ? winc : binc;
-                if (clock >= 0) allocateTime(clock, inc, movestogo, moveOverhead, lim);
+                if (clock != INT_MIN) allocateTime(std::max(clock, 0), inc, movestogo, moveOverhead, lim);
                 else if (!depthGiven && !infinite) lim.softMs = lim.hardMs = 3000;
             }
 
