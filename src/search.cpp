@@ -49,7 +49,9 @@ static const int IIR_MIN_DEPTH = 4;
 static const int SE_MIN_DEPTH = 7, SE_MARGIN = 2;
 static const int RAZOR_MAX_DEPTH = 3, RAZOR_BASE = 200, RAZOR_MARGIN = 150;   
 static const int PROBCUT_MIN_DEPTH = 5, PROBCUT_MARGIN = 160, PROBCUT_REDUCTION = 4;
-static const int SEE_PRUNE_MAX_DEPTH = 6, SEE_PRUNE_MARGIN = 90;       
+static const int SEE_PRUNE_MAX_DEPTH = 6, SEE_PRUNE_MARGIN = 90;    
+static const int CORR_SIZE = 16384, CORR_GRAIN = 256, CORR_MAX = 32 * CORR_GRAIN;
+static const int CORR_MAX_ERROR = 192;
 
 enum Flag : uint8_t { EXACT, LOWER, UPPER };
 
@@ -213,6 +215,7 @@ struct ThreadData {
     int      history[2][64][64];                  
     int      contHist[2][6 * 64][2 * 6 * 64];
     int      capHist[2][6][64][6];
+    int      pawnCorr[2][CORR_SIZE];
     Move     counterMove[6][64];                  
     int      stkPt[MAX_PLY + 2], stkTo[MAX_PLY + 2];
     int      evalStack[MAX_PLY + 2];              
@@ -238,6 +241,7 @@ struct ThreadData {
         std::memset(history, 0, sizeof(history));
         std::memset(contHist, 0, sizeof(contHist));
         std::memset(capHist, 0, sizeof(capHist));
+        std::memset(pawnCorr, 0, sizeof(pawnCorr));
         for (auto& row : counterMove) for (Move& m : row) m = Move();
         for (auto& k : killers) k[0] = k[1] = Move();
         std::memset(stkPt, 0, sizeof(stkPt));
@@ -463,6 +467,22 @@ static inline void checkTime(ThreadData& td) {
 uint64_t searchNodes() { return g_totalNodes; }
 
 static inline int sideIdx(const Board& b) { return b.sideToMove() == Color::WHITE ? 0 : 1; }
+
+static inline int pawnKey(const Board& b) {
+    const uint64_t w  = b.pieces(PieceType::PAWN, Color::WHITE).getBits();
+    const uint64_t bl = b.pieces(PieceType::PAWN, Color::BLACK).getBits();
+    return (int)(((w * 0x9E3779B97F4A7C15ULL) ^ (bl * 0xC2B2AE3D27D4EB4FULL)) >> 50);
+}
+static inline int pawnCorrection(const ThreadData& td, const Board& b) {
+    return td.pawnCorr[sideIdx(b)][pawnKey(b)] / CORR_GRAIN;
+}
+static inline void updatePawnCorr(ThreadData& td, const Board& b, int depth, int error) {
+    int& e = td.pawnCorr[sideIdx(b)][pawnKey(b)];
+    error = std::clamp(error, -CORR_MAX_ERROR, CORR_MAX_ERROR);
+    const int w = std::min(depth + 1, 16);
+    e = (e * (256 - w) + error * CORR_GRAIN * w) / 256;
+    e = std::max(-CORR_MAX, std::min(e, CORR_MAX));
+}
 
 static inline void gravity(int& h, int bonus) {
     h += bonus - h * std::abs(bonus) / MAX_HIST;     
@@ -754,8 +774,11 @@ static int negamax(ThreadData& td, Board& b, int depth, int alpha, int beta, int
     if (!singular && depth >= IIR_MIN_DEPTH && ttMove == Move()) --depth;
 
     const bool prunable = !pvNode && !inCheck && std::abs(beta) < MATE_BOUND;
-    int staticEval = NO_EVAL;
-    if (!inCheck) staticEval = evalAt(td, b, ply);
+    int rawEval = NO_EVAL, staticEval = NO_EVAL;
+    if (!inCheck) {
+        rawEval = evalAt(td, b, ply);
+        staticEval = rawEval + pawnCorrection(td, b);
+    }
     td.evalStack[ply] = staticEval;
 
     bool improving = false;
@@ -926,6 +949,9 @@ static int negamax(ThreadData& td, Board& b, int depth, int alpha, int beta, int
     if (!singular) {
         const int flag = best <= alphaOrig ? UPPER : (best >= beta ? LOWER : EXACT);
         ttStore(key, flag == UPPER ? 0 : bestMove.move(), toTT(best, ply), depth, flag);
+        const bool noisy = flag != UPPER && !(bestMove == Move()) && (b.isCapture(bestMove) || bestMove.typeOf() == Move::PROMOTION);
+        if (!inCheck && !noisy && std::abs(best) < 20000 && !(flag == LOWER && best <= staticEval) && !(flag == UPPER && best >= staticEval))
+            updatePawnCorr(td, b, depth, best - rawEval);
     }
     return best;
 }
