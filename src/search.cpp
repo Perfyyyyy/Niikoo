@@ -929,8 +929,9 @@ static int negamax(ThreadData& td, Board& b, int depth, int alpha, int beta, int
             const int bonus = std::min(depth * depth, 1200);
             if (quiet) {
                 if (!(m == td.killers[ply][0])) { td.killers[ply][1] = td.killers[ply][0]; td.killers[ply][0] = m; }
-                updateQuiet(td, b, side, ply, m, bonus);
-                for (int q = 0; q < nq; ++q) updateQuiet(td, b, side, ply, quiets[q], -bonus);   
+                const int quietBonus = std::min(150 * depth, 1500);
+                updateQuiet(td, b, side, ply, m, quietBonus);
+                for (int q = 0; q < nq; ++q) updateQuiet(td, b, side, ply, quiets[q], -quietBonus);  
                 if (td.stkTo[ply] >= 0) td.counterMove[td.stkPt[ply]][td.stkTo[ply]] = m;
             } else if (b.isCapture(m)) {
                 updateCapture(td, b, side, m, bonus);
@@ -952,7 +953,7 @@ static int negamax(ThreadData& td, Board& b, int depth, int alpha, int beta, int
         const bool noisy = flag != UPPER && !(bestMove == Move()) && (b.isCapture(bestMove) || bestMove.typeOf() == Move::PROMOTION);
         if (!inCheck && !noisy && std::abs(best) < 20000 && !(flag == LOWER && best <= staticEval) && !(flag == UPPER && best >= staticEval))
             updatePawnCorr(td, b, depth, best - rawEval);
-    }
+        }
     return best;
 }
 
