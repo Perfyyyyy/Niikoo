@@ -1,13 +1,25 @@
-# Third-party material used by this engine
+# Third-party notices
 
-| What | Where | Licence / terms |
-|---|---|---|
-| chess-library v0.9.9 by disservin (board, move generation, rules) | `chess.hpp` | MIT. https://github.com/Disservin/chess-library |
-| Fathom (Syzygy tablebase probing) | `fathom/` | MIT. https://github.com/jdart1/Fathom |
-| Piece-square tables and piece values | `tables.hpp` | These match the well-known "Simplified Evaluation Function" published on the Chess Programming Wiki. Widely shared.|
-| Training data: Lichess evaluation database (Stockfish evaluations of positions) | not in the repo (downloaded by `prep_data.py`) | CC0 (public domain). https://database.lichess.org |
-| Opening book `Perfect2023.bin` | https://www.chessengeria.eu/post/perfect-2023-books | Made by Mr. Sedat Canbaz |
+Niikoo is released under the [MIT License](LICENSE). It uses the following third-party material, which remains
+under its own terms.
 
-Techniques used here (alpha-beta, transposition table, late move reductions, mate distance pruning, history heuristics,
-NNUE with king buckets / output buckets / pairwise activation) are general, widely published ideas. The code for them in this
-repo was written for this project; no source files from Stockfish or other engines were copied in.
+## Code
+
+| Component | Used for | Location | License |
+|-----------|----------|----------|---------|
+| [chess-library](https://github.com/Disservin/chess-library) 0.9.9 by Disservin | Board, move generation, rules | `src/chess.hpp` | MIT |
+| [Fathom](https://github.com/jdart1/Fathom), (c) Ronald de Man, basil00 and Jon Dart | Syzygy tablebase probing | `src/fathom/` | MIT |
+
+The full license texts are kept at the top of the source files.
+
+## Data
+
+| Material | Used for | Source and terms |
+|----------|----------|------------------|
+| Lichess evaluation database | Training the network | [database.lichess.org](https://database.lichess.org/), CC0 |
+| `Perfect2023.bin` by Sedat Canbaz | Opening book | [chessengeria.eu](https://www.chessengeria.eu/post/perfect-2023-books), see the source for terms |
+
+## Techniques
+
+Alpha-beta search, transposition tables, late move reductions, history heuristics and NNUE with king and output
+buckets are widely published ideas.
